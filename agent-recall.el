@@ -402,7 +402,7 @@ Keys are absolute file paths, values are plists
   "Origin information for a transcript navigation session."
   id kind backend minibuffer origin-window selected-file selected-line
   transcript-buffer origin-buffer origin-marker valid-function
-  resume-function abort-function state quit-window-configuration)
+  resume-function abort-function state quit-window-configuration pending-action)
 
 (defvar agent-recall--navigation-session-counter 0
   "Monotonic counter used to create navigation session identifiers.")
@@ -658,7 +658,8 @@ ORIGIN-BUFFER and ORIGIN-MARKER identify a persistent result location."
             (setq agent-recall--picker-navigation-session nil)))))
     (when-let* ((marker (agent-recall--navigation-session-origin-marker session)))
       (set-marker marker nil))
-    (setf (agent-recall--navigation-session-state session) 'closed)
+    (setf (agent-recall--navigation-session-state session) 'closed
+          (agent-recall--navigation-session-pending-action session) nil)
     (setq agent-recall--navigation-sessions
           (delq session agent-recall--navigation-sessions))
     (unless agent-recall--navigation-sessions
@@ -2688,29 +2689,50 @@ Window placement for the non-viewport path is controlled by
       (agent-shell-viewport--show-buffer :shell-buffer buffer)
     (pop-to-buffer buffer)))
 
+(defun agent-recall--resume-transcript (session-id file &optional force)
+  "Resume SESSION-ID from FILE after closing its originating picker.
+With FORCE, start a new shell even when the session already has one."
+  (let ((origin (car agent-recall--navigation-origins))
+        (action
+         (lambda ()
+           (if-let* ((existing (and (not force)
+                                   (agent-recall--find-session-buffer session-id))))
+               (progn
+                 (message "Switching to existing buffer: %s" (buffer-name existing))
+                 (agent-recall--display-buffer existing))
+             (agent-recall--start-resume session-id file)))))
+    (if (and origin
+             (eq (agent-recall--navigation-session-backend origin) 'suspended))
+        (progn
+          (unless (agent-recall--navigation-session-valid-p origin)
+            (user-error "The originating picker is not available; return to it first"))
+          (setf (agent-recall--navigation-session-pending-action origin) action
+                (agent-recall--navigation-session-quit-window-configuration origin)
+                (current-window-configuration))
+          ;; The Consult reader catches this picker quit and runs ACTION only
+          ;; after preview cleanup and window restoration have completed.
+          (agent-recall--navigation-request-abort origin))
+      (funcall action))))
+
 (defun agent-recall-resume-current ()
-  "Resume this transcript's session, or switch to its existing buffer."
+  "Close this transcript's picker and resume or switch to its session."
   (interactive)
   (let ((session-id (buffer-local-value 'agent-recall--transcript-session-id
                                         (current-buffer)))
         (file (buffer-file-name)))
     (unless session-id
       (user-error "This transcript has no resumable session ID"))
-    (if-let* ((existing (agent-recall--find-session-buffer session-id)))
-        (progn
-          (message "Switching to existing buffer: %s" (buffer-name existing))
-          (agent-recall--display-buffer existing))
-      (agent-recall--start-resume session-id file))))
+    (agent-recall--resume-transcript session-id file)))
 
 (defun agent-recall-force-resume-current ()
-  "Force-resume this transcript's session, ignoring existing buffers."
+  "Close this transcript's picker and force-resume its session."
   (interactive)
   (let ((session-id (buffer-local-value 'agent-recall--transcript-session-id
                                         (current-buffer)))
         (file (buffer-file-name)))
     (unless session-id
       (user-error "This transcript has no resumable session ID"))
-    (agent-recall--start-resume session-id file)))
+    (agent-recall--resume-transcript session-id file t)))
 
 (defun agent-recall--read-working-directory (file)
   "Extract the Working Directory from transcript FILE header.

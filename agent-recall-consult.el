@@ -351,7 +351,8 @@ When SUSPENDED is non-nil, also require Vertico's suspension overlay."
           :origin-buffer (current-buffer)
           :valid-function #'agent-recall-consult--session-valid-p
           :resume-function #'agent-recall-consult--resume-session
-          :abort-function #'agent-recall-consult--abort-session)))
+          :abort-function #'agent-recall-consult--abort-session))
+        action)
     (unwind-protect
         (let ((enable-recursive-minibuffers t)
               (read-options (copy-sequence options)))
@@ -360,7 +361,13 @@ When SUSPENDED is non-nil, also require Vertico's suspension overlay."
           (minibuffer-with-setup-hook
               (lambda () (agent-recall-consult--setup-picker
                           session lookup (plist-get read-options :state)))
-            (apply #'consult--read table read-options)))
+            (condition-case err
+                (apply #'consult--read table read-options)
+              (quit
+               (if-let* ((pending (agent-recall--navigation-session-pending-action
+                                  session)))
+                   (progn (setq action pending) nil)
+                 (signal (car err) (cdr err)))))))
       (let ((configuration
              (agent-recall--navigation-session-quit-window-configuration session)))
         (agent-recall--navigation-cleanup session)
@@ -369,7 +376,10 @@ When SUSPENDED is non-nil, also require Vertico's suspension overlay."
           ;; The configuration was captured while the picker was active, so
           ;; its mini-window still shows the expired minibuffer.  Restoring
           ;; that would leave Vertico's stale overlays on screen.
-          (set-window-configuration configuration nil t))))))
+          (set-window-configuration configuration nil t))
+        (when action
+          ;; Defer until the calling Browse/Search command also unwinds.
+          (run-at-time 0 nil action))))))
 
 (defun agent-recall-consult--browse-read (candidates annotate-function)
   "Read Browse CANDIDATES with Consult and ANNOTATE-FUNCTION."

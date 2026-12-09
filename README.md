@@ -249,6 +249,11 @@ When Consult, Vertico, and `vertico-suspend` are available, Browse preserves the
 
 Run `M-x agent-recall-browse-from-transcript` in the visited transcript to return to the same input, candidate order, selected item, viewport, and preview. The candidate list is a snapshot: edits do not reorder it, and newly created transcripts appear the next time Browse is opened. Run `M-x agent-recall-quit-transcript` to close the transcript and abort its suspended picker cleanly.
 
+Resuming from the transcript with `r` (or force-resuming with `R`) closes its
+suspended picker before switching to or starting the session. The transcript
+buffer stays available. Use `b` instead when you want to keep browsing the same
+picker.
+
 If Consult, Vertico, `vertico-suspend`, or automatic transcript mode is unavailable, Browse retains its one-shot behavior and `M-x agent-recall-browse-from-transcript` opens a fresh picker. If a recorded picker later becomes stale, `M-x agent-recall-browse-from-transcript` safely discards that link and falls back to a fresh Browse picker.
 
 #### Embark integration
@@ -557,9 +562,16 @@ emacs -Q --batch -l test/run-tests.el
 For other package managers, add those dependencies to `load-path` before loading
 the runner. The runner uses source files unless byte-compiled files are present.
 CI runs the suite both ways on Emacs 29.1, 29.4, and 30.1, alongside package-lint,
-checkdoc, and strict compilation of both Lisp modules. The three real-minibuffer
+checkdoc, and strict compilation of both Lisp modules. The real-minibuffer
 tests in `test/test-picker-integration.el` require interactive Emacs and are
-skipped in batch mode.
+skipped in batch mode. Run them in a separate terminal Emacs:
+
+```bash
+emacs -Q -nw -l test/run-picker-tests.el
+```
+
+These tests drive real Consult/Vertico pickers and Evil keys, including resume
+after picker cleanup. Agent processes are replaced at the provider boundary.
 
 ## Support
 

@@ -339,14 +339,12 @@
                (unless transcript-window (ert-fail "Transcript did not open"))
                (select-window transcript-window)
                (setq-local agent-recall--transcript-session-id "test-session")
-               ;; No provider process: resume an already-live test chat through
-               ;; the real resume command and display path.
+               ;; A conversation can already be running while browsing.
+               ;; Display it independently: resume now closes the picker.
                (let ((display-buffer-alist nil)
                      (display-buffer-overriding-action
                       '(display-buffer-pop-up-window)))
-                 (cl-letf (((symbol-function 'agent-recall--find-session-buffer)
-                            (lambda (_) chat)))
-                   (agent-recall-resume-current)))
+                 (agent-recall--display-buffer chat))
                (setq chat-window (get-buffer-window chat))
                (select-window transcript-window)
                (setq expected (mapcar #'window-edges (window-list nil 'nomini)))
@@ -371,6 +369,124 @@
       (kill-buffer chat)
       (delete-file file)
       (unless was-vertico (vertico-mode -1)))))
+
+(defun agent-recall-test--real-picker-resume (force existing)
+  "Resume from a real suspended picker, with FORCE and EXISTING.
+The provider boundary is mocked; key dispatch and picker cleanup are real."
+  (unless (and (not noninteractive)
+               (require 'consult nil t)
+               (require 'vertico nil t)
+               (require 'vertico-suspend nil t)
+               (require 'agent-recall-consult nil t))
+    (ert-skip "Requires interactive Emacs with Consult and Vertico"))
+  (let* ((file (make-temp-file "recall-picker-resume-" nil ".md"
+                              "# Transcript\n\n## User\nhello\n"))
+         (origin (generate-new-buffer " *recall-resume-origin*"))
+         (chat (generate-new-buffer " *recall-resume-chat*"))
+         (agent-recall-browse-preview t)
+         (agent-recall-auto-transcript-mode t)
+         (agent-shell-prefer-viewport-interaction nil)
+         (display-buffer-alist nil)
+         (display-buffer-overriding-action '(display-buffer-same-window))
+         (old-f12 (lookup-key global-map [f12]))
+         (old-f11 (lookup-key global-map [f11]))
+         (was-vertico (bound-and-true-p vertico-mode))
+         (was-evil (bound-and-true-p evil-mode))
+         picker session calls finished expected-edges)
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer origin)
+          (vertico-mode 1)
+          (when (require 'evil nil t) (evil-mode 1))
+          (global-set-key
+           [f12]
+           (lambda ()
+             (interactive)
+             (vertico--exhibit)
+             (agent-recall-consult--visit)
+             (setq unread-command-events '(f11))))
+          (global-set-key
+           [f11]
+           (lambda ()
+             (interactive)
+             (sit-for 0.1)
+             (setq session (buffer-local-value
+                            'agent-recall--picker-navigation-session picker))
+             (let* ((transcript
+                     (agent-recall--navigation-session-transcript-buffer session))
+                    (window (get-buffer-window transcript)))
+               (unless window (ert-fail "Transcript did not open"))
+               (select-window window)
+               (setq-local agent-recall--transcript-session-id "test-session")
+               (setq expected-edges
+                     (mapcar #'window-edges (window-list nil 'nomini)))
+               (should (eq (key-binding (kbd (if force "R" "r")))
+                           (if force #'agent-recall-force-resume-current
+                             #'agent-recall-resume-current)))
+               (setq unread-command-events
+                     (listify-key-sequence (kbd (if force "R" "r")))))))
+          (cl-letf
+              (((symbol-function 'agent-recall--find-session-buffer)
+                (lambda (id)
+                  (should-not force)
+                  (should (equal id "test-session"))
+                  (should (= 0 (minibuffer-depth)))
+                  (push 'lookup calls)
+                  (and existing chat)))
+               ((symbol-function 'agent-recall--start-resume)
+                (lambda (id transcript)
+                  (should (equal id "test-session"))
+                  (should (equal (file-truename transcript) (file-truename file)))
+                  (should (= 0 (minibuffer-depth)))
+                  (push 'start calls)
+                  (agent-recall--display-buffer chat)))
+               ((symbol-function 'agent-recall--display-buffer)
+                (let ((display (symbol-function 'agent-recall--display-buffer)))
+                  (lambda (buffer)
+                    (should-not (active-minibuffer-window))
+                    (should (eq 'closed
+                                (agent-recall--navigation-session-state session)))
+                    (should-not (memq session agent-recall--navigation-sessions))
+                    (funcall display buffer)
+                    (setq finished t)))))
+            (setq unread-command-events '(f12))
+            (minibuffer-with-setup-hook
+                (lambda () (setq picker (current-buffer)))
+              (with-timeout (5 (ert-fail "Timed out closing picker for resume"))
+                (agent-recall-consult--browse-read
+                 (list (agent-recall--make-candidate "one" file nil 'browse))
+                 #'ignore)))
+            (with-timeout (5 (ert-fail "Deferred resume did not run"))
+              (while (not finished) (accept-process-output nil 0.05))))
+          (should (= 0 (minibuffer-depth)))
+          (should-not (active-minibuffer-window))
+          (should (eq (window-buffer (selected-window)) chat))
+          (should (equal expected-edges
+                         (mapcar #'window-edges (window-list nil 'nomini))))
+          (should (equal (nreverse calls)
+                         (cond (force '(start))
+                               (existing '(lookup))
+                               (t '(lookup start))))))
+      (define-key global-map [f12] old-f12)
+      (define-key global-map [f11] old-f11)
+      (when-let ((buffer (get-file-buffer file))) (kill-buffer buffer))
+      (kill-buffer origin)
+      (kill-buffer chat)
+      (delete-file file)
+      (unless was-vertico (vertico-mode -1))
+      (unless was-evil (when (fboundp 'evil-mode) (evil-mode -1))))))
+
+(ert-deftest test-picker-real-resume-switches-after-minibuffer-exit ()
+  "The real r key closes its picker before switching to a live shell."
+  (agent-recall-test--real-picker-resume nil t))
+
+(ert-deftest test-picker-real-resume-starts-after-minibuffer-exit ()
+  "The real r key closes its picker before starting a restored shell."
+  (agent-recall-test--real-picker-resume nil nil))
+
+(ert-deftest test-picker-real-force-resume-starts-after-minibuffer-exit ()
+  "The real R key closes its picker and always starts a restored shell."
+  (agent-recall-test--real-picker-resume t t))
 
 (provide 'test-picker-integration)
 ;;; test-picker-integration.el ends here
